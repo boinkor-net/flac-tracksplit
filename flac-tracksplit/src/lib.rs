@@ -2,7 +2,7 @@ use anyhow::{Context, bail};
 use int_conv::Truncate;
 use metaflac::{
     Block,
-    block::{Picture, PictureType, StreamInfo, VorbisComment},
+    block::{Picture, PictureType, SeekPoint, SeekTable, StreamInfo, VorbisComment},
 };
 use more_asserts as ma;
 use std::{
@@ -22,6 +22,8 @@ use symphonia_core::{
     meta::{StandardVisualKey, Tag, Value, Visual},
 };
 use tracing::{debug, info, instrument, warn};
+
+const SEEKPOINT_INTERVAL_SECONDS: u64 = 10;
 
 /// Detect if the current cue track has any pregaps, and return their end/start timestamps, if so.
 fn maybe_pregap(cue: &Cue) -> Option<CuePoint> {
@@ -302,14 +304,22 @@ impl Track {
         buf
     }
 
-    /// Write a track's
-    /// [STREAM](https://xiph.org/flac/format.html#stream) metadata
-    /// blocks - first STREAMINFO, then the remainder containing
-    /// pictures and vorbis comments.
+    /// Write a track's [STREAM](https://xiph.org/flac/format.html#stream) metadata blocks.
+    /// Write STREAMINFO, comments and pictures without a seek table.
     #[instrument(skip(self, to), fields(number = self.number, path = ?self.pathname()), err)]
     pub fn write_metadata<S: Write>(
         &self,
         total_samples: u64,
+        metadata_padding: u32,
+        to: S,
+    ) -> anyhow::Result<()> {
+        self.write_metadata_with_seek_table(total_samples, None, metadata_padding, to)
+    }
+
+    fn write_metadata_with_seek_table<S: Write>(
+        &self,
+        total_samples: u64,
+        seek_table: Option<SeekTable>,
         metadata_padding: u32,
         mut to: S,
     ) -> anyhow::Result<()> {
@@ -359,8 +369,12 @@ impl Track {
             );
         }
         streaminfo.total_samples = total_samples;
-        let headers = vec![Block::StreamInfo(streaminfo), Block::VorbisComment(comment)];
-        for block in headers.into_iter().chain(pictures.into_iter()) {
+        let mut headers = vec![Block::StreamInfo(streaminfo)];
+        if let Some(seek_table) = seek_table {
+            headers.push(Block::SeekTable(seek_table));
+        }
+        headers.push(Block::VorbisComment(comment));
+        for block in headers.into_iter().chain(pictures) {
             block
                 .write_to(false, &mut to)
                 .with_context(|| format!("writing block {:?}", block))?;
@@ -375,11 +389,28 @@ impl Track {
     /// [FRAME](https://xiph.org/flac/format.html#frame) sequence,
     /// containing compressed audio samples. Returns the number of samples actually processed.
     #[instrument(skip(self, from, to), fields(number = self.number, path = ?self.pathname()), err)]
-    pub fn write_audio<S: Write>(&self, from: &mut FlacReader, mut to: S) -> anyhow::Result<u64> {
+    pub fn write_audio<S: Write>(&self, from: &mut FlacReader, to: S) -> anyhow::Result<u64> {
+        self.write_audio_with_seek_table(from, to)
+            .map(|(sample_count, _)| sample_count)
+    }
+
+    fn write_audio_with_seek_table<S: Write>(
+        &self,
+        from: &mut FlacReader,
+        mut to: S,
+    ) -> anyhow::Result<(u64, SeekTable)> {
         // TODO: Seek to the track start. Currently, this is only
         // called in sequence (we're parallel per-file), so no need to
         // do that rn, but it would be nice!
 
+        let seekpoint_interval =
+            u64::from(self.streaminfo.sample_rate) * SEEKPOINT_INTERVAL_SECONDS;
+        if seekpoint_interval == 0 {
+            bail!("FLAC sample rate must be positive");
+        }
+        let mut next_seekpoint_sample = 0;
+        let mut frame_offset = 0u64;
+        let mut seekpoints = Vec::new();
         let mut last_end: u64 = 0;
         let mut frame = OffsetFrame::default();
         loop {
@@ -400,14 +431,26 @@ impl Track {
             // * Recompute the 8-bit header CRC
             // * Recompute the 16-bit footer CRC
 
+            let sample_number = frame.samples_processed;
             let updated_buf = frame
                 .process(packet)
                 .with_context(|| format!("processing frame at ts {}", ts))?;
+            if sample_number >= next_seekpoint_sample {
+                let frame_samples = u16::try_from(frame.samples_processed - sample_number)
+                    .context("FLAC frame sample count")?;
+                seekpoints.push(make_seek_point(sample_number, frame_offset, frame_samples));
+                while next_seekpoint_sample <= sample_number {
+                    next_seekpoint_sample += seekpoint_interval;
+                }
+            }
+            frame_offset = frame_offset
+                .checked_add(updated_buf.len() as u64)
+                .context("FLAC frame offset overflow")?;
             to.write_all(&updated_buf)?;
 
             last_end = ts + dur;
             if last_end >= self.end_ts {
-                return Ok(frame.samples_processed);
+                return Ok((frame.samples_processed, SeekTable { seekpoints }));
             }
         }
     }
@@ -425,16 +468,30 @@ impl Track {
             create_dir_all(parent).context("creating album dir")?;
         }
         let mut f = File::create(path).unwrap();
-        let sample_count = self
-            .write_audio(reader, &mut audio_buffer)
+        let (sample_count, seek_table) = self
+            .write_audio_with_seek_table(reader, &mut audio_buffer)
             .with_context(|| format!("buffering track {:?} audio", path))?;
 
-        self.write_metadata(sample_count, metadata_padding, &mut f)
-            .with_context(|| format!("writing track {:?}", path))?;
+        self.write_metadata_with_seek_table(
+            sample_count,
+            Some(seek_table),
+            metadata_padding,
+            &mut f,
+        )
+        .with_context(|| format!("writing track {:?}", path))?;
         f.write_all(audio_buffer)
             .with_context(|| format!("writing track {:?} audio", path))?;
         Ok(pathbuf)
     }
+}
+
+// metaflac 0.2 keeps SeekPoint fields private. Use its on-disk constructor.
+fn make_seek_point(sample_number: u64, offset: u64, frame_samples: u16) -> SeekPoint {
+    let mut bytes = [0; 18];
+    bytes[0..8].copy_from_slice(&sample_number.to_be_bytes());
+    bytes[8..16].copy_from_slice(&offset.to_be_bytes());
+    bytes[16..18].copy_from_slice(&frame_samples.to_be_bytes());
+    SeekPoint::from_bytes(&bytes)
 }
 
 fn translate_visual_key(key: StandardVisualKey) -> PictureType {
@@ -520,21 +577,21 @@ impl OffsetFrame {
         // the `desc` fields).
         let block_samples: u64 = match block_size_enc & 0b1111 {
             0b0110 => {
-                // block size is given in the next 8 bits:
+                // The explicit block size is stored minus one (RFC 9639, section 9.1.1).
                 let bs_u8 = frame_reader.read_u8().context("8bit block size")?;
                 header_crc.process_byte(bs_u8);
                 footer_crc.process_byte(bs_u8);
                 frame_out.write_all(&[bs_u8])?;
-                bs_u8.into()
+                u64::from(bs_u8) + 1
             }
             0b0111 => {
-                // block size given in the next 16 bits:
-                let bs = frame_reader.read_be_u16().context("8bit block size")?;
+                // The 16-bit form also stores the block size minus one.
+                let bs = frame_reader.read_be_u16().context("16bit block size")?;
                 let bs_u8 = bs.to_be_bytes();
                 header_crc.process_double_bytes(bs_u8);
                 footer_crc.process_double_bytes(bs_u8);
                 frame_out.write_all(&bs_u8)?;
-                bs.into()
+                u64::from(bs) + 1
             }
             0b0001 => 192,
             0b0000 => bail!("reserved sample count"),
@@ -677,7 +734,7 @@ fn utf8_encode_be_u64(input: u64) -> anyhow::Result<Vec<u8>> {
 mod test {
     use super::*;
     use proptest::{prop_assert_eq, proptest};
-    use std::fmt;
+    use std::{fmt, io::Cursor};
     use symphonia_core::io::BufReader;
 
     struct V<'a>(&'a [u8]);
@@ -712,5 +769,75 @@ mod test {
                 "received:\n{:#064b} but wanted:\n{:#064b}",
                 decoded.0, input);
         }
+    }
+
+    #[test]
+    fn writes_seektable_for_rebased_frames() -> anyhow::Result<()> {
+        // 25 s of synthetic 8 kHz mono silence, 1024 samples per block, no seek table.
+        let source = include_bytes!("../tests/fixtures/seek-table-source.flac");
+        let mss = MediaSourceStream::new(Box::new(Cursor::new(source)), Default::default());
+        let mut reader = FlacReader::try_new(mss, &Default::default())?;
+        let streaminfo = StreamInfo::from_bytes(
+            reader
+                .default_track()
+                .unwrap()
+                .codec_params
+                .extra_data
+                .as_ref()
+                .unwrap(),
+        );
+        // Start partway through the source so frame numbers must be rebased.
+        let start_ts = reader.next_packet()?.dur;
+        let track = Track {
+            number: 2,
+            start_ts,
+            end_ts: streaminfo.total_samples,
+            streaminfo,
+            tags: Vec::new(),
+            visuals: Vec::new(),
+        };
+        let mut audio = Vec::new();
+        let (samples, table) = track.write_audio_with_seek_table(&mut reader, &mut audio)?;
+        assert_eq!(samples, track.end_ts - start_ts);
+
+        let mut output = Vec::new();
+        track.write_metadata_with_seek_table(samples, Some(table), 16, &mut output)?;
+        let mut blocks = Cursor::new(&output[4..]);
+        let (_, _, Block::StreamInfo(info)) = Block::read_from(&mut blocks)? else {
+            panic!("expected STREAMINFO");
+        };
+        assert_eq!(info.total_samples, samples);
+        let (_, _, Block::SeekTable(table)) = Block::read_from(&mut blocks)? else {
+            panic!("expected SEEKTABLE");
+        };
+        assert_eq!(table.seekpoints.len(), 3);
+
+        // Compare each serialized point with the corresponding output packet.
+        output.extend_from_slice(&audio);
+        let mss = MediaSourceStream::new(Box::new(Cursor::new(output)), Default::default());
+        let mut reader = FlacReader::try_new(mss, &Default::default())?;
+        let mut offset = 0;
+        let mut next = 0;
+        let mut points = table.seekpoints.iter();
+        let mut total = 0;
+        while total < samples {
+            let packet = reader.next_packet()?;
+            assert_eq!(packet.ts, total);
+            if packet.ts >= next {
+                let point = points.next().expect("missing seek point").to_bytes();
+                assert_eq!(u64::from_be_bytes(point[..8].try_into()?), packet.ts);
+                assert_eq!(u64::from_be_bytes(point[8..16].try_into()?), offset);
+                assert_eq!(
+                    u16::from_be_bytes(point[16..].try_into()?) as u64,
+                    packet.dur
+                );
+                next += 10 * u64::from(info.sample_rate);
+            }
+            total += packet.dur;
+            offset += packet.buf().len() as u64;
+        }
+        assert_eq!(total, samples);
+        assert!(points.next().is_none());
+        Ok(())
     }
 }
